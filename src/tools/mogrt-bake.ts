@@ -127,7 +127,7 @@ function crc32(data: Buffer): number {
 }
 
 // Part of a prepared title's file name: change it when the files change, so old ones aren't reused.
-const BAKE_VERSION = "2";
+const BAKE_VERSION = "3";
 
 /** 1 January 1980, the earliest date a zip can hold. Zero is not a date: it has month 0 and day 0. */
 const ZIP_DATE = (1 << 5) | 1;
@@ -144,7 +144,8 @@ export function writeZip(entries: ZipEntry[]): Buffer {
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0x0800, 6); // UTF-8 names
+    const flags = /^[\x20-\x7e]*$/.test(entry.name) ? 0 : 0x0800; // UTF-8, said only of names that need it
+    local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(8, 8);
     local.writeUInt16LE(ZIP_DATE, 12);
     local.writeUInt32LE(crc, 14);
@@ -155,13 +156,14 @@ export function writeZip(entries: ZipEntry[]): Buffer {
     header.writeUInt32LE(0x02014b50, 0);
     header.writeUInt16LE(20, 4);
     header.writeUInt16LE(20, 6);
-    header.writeUInt16LE(0x0800, 8);
+    header.writeUInt16LE(flags, 8);
     header.writeUInt16LE(8, 10);
     header.writeUInt16LE(ZIP_DATE, 14);
     header.writeUInt32LE(crc, 16);
     header.writeUInt32LE(compressed.length, 20);
     header.writeUInt32LE(entry.data.length, 24);
     header.writeUInt16LE(name.length, 28);
+    header.writeUInt32LE(0x20, 38); // an ordinary file
     header.writeUInt32LE(offset, 42);
     parts.push(local, name, compressed);
     central.push(header, name);
@@ -226,6 +228,16 @@ function encodeSourceText(json: Record<string, unknown>): string {
   const header = Buffer.alloc(8);
   header.writeUInt32LE(body.length, 0);
   return Buffer.concat([header, body]).toString("base64");
+}
+
+// Premiere names each block of data by a hash in its tag, ending in the block's
+// length, and may take two blocks of one name to be the same. How Premiere works
+// it out isn't published, so changed text gets a hash of our own in that form.
+function renameBlob(tag: string, base64: string): string {
+  const raw = Buffer.from(base64, "base64");
+  const hex = createHash("sha256").update(raw).digest("hex").slice(0, 24) + raw.length.toString(16).padStart(8, "0");
+  const name = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+  return tag.replace(/(\sBinaryHash=")[^"]*(")/, `$1${name}$2`);
 }
 
 function prprojOf(prgraphic: Buffer): { entries: ZipEntry[]; index: number; xml: string } {
@@ -404,7 +416,8 @@ export function bakePremiereTitle(
     } else {
       const json = structuredClone(entry.blob.json);
       json.mTextParam.mStyleSheet.mText = line;
-      rewritten += entry.open + encodeSourceText(json) + entry.close;
+      const data = encodeSourceText(json);
+      rewritten += renameBlob(entry.open, data) + data + entry.close;
     }
     cursor = entry.end;
   });
@@ -420,12 +433,12 @@ export function bakePremiereTitle(
 
   graphicEntries[prprojIndex] = { name: graphicEntries[prprojIndex].name, data: gzipSync(Buffer.from(rewritten, "utf8")) };
   const output: ZipEntry[] = [];
+  const project = writeZip(graphicEntries);
   for (const entry of entries) {
-    // Localized project variants still hold the default text; drop them so
-    // Premiere uses the rewritten project.prgraphic in every UI language.
-    if (/^project_[A-Za-z]{2}_[A-Za-z]{2}\.prgraphic$/.test(entry.name)) continue;
     if (entry.name === "definition.json") output.push({ name: entry.name, data: Buffer.from(definitionMark + stringifyExact(definition), "utf8") });
-    else if (entry.name === "project.prgraphic") output.push({ name: entry.name, data: writeZip(graphicEntries) });
+    // definition.json lists the localized projects, so they stay, but they hold
+    // the default text: each becomes the rewritten project.
+    else if (/^project(_[A-Za-z]{2}_[A-Za-z]{2})?\.prgraphic$/.test(entry.name)) output.push({ name: entry.name, data: project });
     else output.push(entry);
   }
 

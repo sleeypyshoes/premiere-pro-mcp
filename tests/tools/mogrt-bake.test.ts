@@ -125,18 +125,27 @@ describe("bakePremiereTitle", () => {
     expect(readTemplateKind(result.path)).toBe("premiere");
   });
 
-  it("updates definition.json in every locale, assigns a new capsuleID, drops localized projects, and keeps other entries", () => {
+  it("updates definition.json in every locale, assigns a new capsuleID, rewrites localized projects, and keeps other entries", () => {
     const { path } = bakePremiereTitle(lowerThird, ["Role", "Name"], outDir, () => "capsule-2");
     const zip = readFileSync(path);
     const names = readZipEntries(zip).map((e) => e.name);
-    expect(names).toEqual(["definition.json", "project.prgraphic", "thumb.png"]);
+    expect(names).toEqual(["definition.json", "project.prgraphic", "project_ja_JP.prgraphic", "thumb.png"]);
+    expect(readZipEntry(zip, "project_ja_JP.prgraphic")).toEqual(readZipEntry(zip, "project.prgraphic"));
     const definition = JSON.parse(readZipEntry(zip, "definition.json")!.toString("utf8").replace(/^\uFEFF/, ""));
     expect(definition.capsuleID).toBe("capsule-2");
     const texts = definition.clientControls.filter((c: { type: number }) => c.type === 6).map((c: { value: { strDB: Array<{ str: string }> } }) => c.value.strDB.map((e) => e.str));
     expect(texts).toEqual([["Role", "Role"], ["Name", "Name"]]);
     // Styling in the blob survives.
     const prproj = readZipEntries(readZipEntry(zip, "project.prgraphic")!)[0];
-    expect(gunzipSync(prproj.data).toString()).toContain('Encoding="base64" BinaryHash="h0"');
+    const xml = gunzipSync(prproj.data).toString();
+    const blocks = [...xml.matchAll(/Encoding="base64" BinaryHash="([^"]*)">([^<]*)</g)];
+    expect(blocks).toHaveLength(2);
+    // Changed text no longer goes by the hash of the text it replaced.
+    for (const [, hash, data] of blocks) {
+      expect(hash).toMatch(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+      expect(parseInt(hash.slice(-8), 16)).toBe(Buffer.from(data, "base64").length);
+    }
+    expect(blocks[0][1]).not.toBe(blocks[1][1]);
   });
 
   it.each(["", "\uFEFF"])("keeps numbers too big for JavaScript, and the byte order mark as it was (%j)", (mark) => {
