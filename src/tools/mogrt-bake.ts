@@ -126,6 +126,9 @@ function crc32(data: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+// Part of a prepared title's file name: change it when the files change, so old ones aren't reused.
+const BAKE_VERSION = "2";
+
 /** 1 January 1980, the earliest date a zip can hold. Zero is not a date: it has month 0 and day 0. */
 const ZIP_DATE = (1 << 5) | 1;
 
@@ -185,6 +188,20 @@ export function readTemplateKind(mogrtPath: string): TemplateKind {
   return templateKind(centralDirectory(readBoundedRegularFile(mogrtPath, MAX_TEMPLATE_BYTES)).map((entry) => entry.name));
 }
 
+// Template files hold whole numbers too big for JavaScript, such as
+// 9223372036854775807. Rounded, they no longer fit in 64 bits and Premiere may
+// refuse the file, so they are carried through as marked text.
+const BIG_NUMBER = `big-number-${randomUUID()}:`;
+
+function parseExact(text: string): any {
+  return JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, (token) =>
+    /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token)) ? `"${BIG_NUMBER}${token}"` : token));
+}
+
+function stringifyExact(value: unknown): string {
+  return JSON.stringify(value).replace(new RegExp(`"${BIG_NUMBER}(-?\\d+)"`, "g"), "$1");
+}
+
 interface SourceTextBlob {
   text: string;
   json: Record<string, any>;
@@ -196,7 +213,7 @@ function decodeSourceText(base64: string): SourceTextBlob | null {
   const length = raw.readUInt32LE(0);
   if (8 + length > raw.length) return null;
   try {
-    const json = JSON.parse(raw.subarray(8, 8 + length).toString("utf16le")) as Record<string, any>;
+    const json = parseExact(raw.subarray(8, 8 + length).toString("utf16le")) as Record<string, any>;
     const text = json?.mTextParam?.mStyleSheet?.mText;
     return typeof text === "string" ? { text, json } : null;
   } catch {
@@ -205,7 +222,7 @@ function decodeSourceText(base64: string): SourceTextBlob | null {
 }
 
 function encodeSourceText(json: Record<string, unknown>): string {
-  const body = Buffer.from(JSON.stringify(json), "utf16le");
+  const body = Buffer.from(stringifyExact(json), "utf16le");
   const header = Buffer.alloc(8);
   header.writeUInt32LE(body.length, 0);
   return Buffer.concat([header, body]).toString("base64");
@@ -313,13 +330,15 @@ export function bakePremiereTitle(
   if (templateKind([...byName.keys()]) !== "premiere") throw new Error("Not a Premiere-built template (no project.prgraphic)");
 
   const cacheKey = options.strictLayerMapping ? { namedFields: lines } : lines;
-  const digest = createHash("sha256").update(readBoundedRegularFile(templatePath, MAX_TEMPLATE_BYTES)).update("\u0000").update(JSON.stringify(cacheKey)).digest("hex").slice(0, 16);
+  const digest = createHash("sha256").update(readBoundedRegularFile(templatePath, MAX_TEMPLATE_BYTES)).update("\u0000").update(BAKE_VERSION).update(JSON.stringify(cacheKey)).digest("hex").slice(0, 16);
   const slug = (templatePath.split(/[\\/]/).pop() ?? "title").replace(/\.mogrt$/i, "").replace(/[^A-Za-z0-9._-]+/g, "-");
   const outPath = join(outDir, `${slug}-${digest}.mogrt`);
 
   const definitionEntry = byName.get("definition.json");
   if (!definitionEntry) throw new Error("Template has no definition.json");
-  const definition = JSON.parse(definitionEntry.data.toString("utf8").replace(/^﻿/, "")) as Record<string, any>;
+  const definitionText = definitionEntry.data.toString("utf8");
+  const definitionMark = definitionText.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const definition = parseExact(definitionText.slice(definitionMark.length)) as Record<string, any>;
   const textControls = (Array.isArray(definition.clientControls) ? definition.clientControls : [])
     .filter((control: Record<string, unknown>) => Number(control?.type) === TEXT_CONTROL_TYPE);
   if (lines.length > textControls.length) {
@@ -405,7 +424,7 @@ export function bakePremiereTitle(
     // Localized project variants still hold the default text; drop them so
     // Premiere uses the rewritten project.prgraphic in every UI language.
     if (/^project_[A-Za-z]{2}_[A-Za-z]{2}\.prgraphic$/.test(entry.name)) continue;
-    if (entry.name === "definition.json") output.push({ name: entry.name, data: Buffer.from("﻿" + JSON.stringify(definition), "utf8") });
+    if (entry.name === "definition.json") output.push({ name: entry.name, data: Buffer.from(definitionMark + stringifyExact(definition), "utf8") });
     else if (entry.name === "project.prgraphic") output.push({ name: entry.name, data: writeZip(graphicEntries) });
     else output.push(entry);
   }

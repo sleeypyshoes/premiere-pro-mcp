@@ -139,6 +139,20 @@ describe("bakePremiereTitle", () => {
     expect(gunzipSync(prproj.data).toString()).toContain('Encoding="base64" BinaryHash="h0"');
   });
 
+  it.each(["", "\uFEFF"])("keeps numbers too big for JavaScript, and the byte order mark as it was (%j)", (mark) => {
+    const source = readZipEntries(readFileSync(lowerThird)).map((entry) => entry.name !== "definition.json" ? entry : {
+      name: entry.name,
+      data: Buffer.from(mark + entry.data.toString("utf8").replace(/^\uFEFF/, "").replace("{", '{"ticks":9223372036854775807,"low":[-9223372036854775808],"note":"\\"9223372036854775807\\" 1",')),
+    });
+    const template = join(workspace, `Big ${mark.length}.mogrt`);
+    writeFileSync(template, writeZip(source));
+    const { path, checks } = bakePremiereTitle(template, ["9223372036854775807", "Name"], outDir);
+    expect(checks.every((check) => check.actual === check.expected)).toBe(true);
+    const text = readZipEntry(readFileSync(path), "definition.json")!.toString("utf8");
+    expect(text.startsWith(`${mark}{"ticks":9223372036854775807,"low":[-9223372036854775808],"note":"\\"9223372036854775807\\" 1",`)).toBe(true);
+    expect(text).toContain('"str":"9223372036854775807"');
+  });
+
   it("reuses the same file for the same template and text", () => {
     const first = bakePremiereTitle(lowerThird, ["Same", "Text"], outDir);
     const second = bakePremiereTitle(lowerThird, ["Same", "Text"], outDir);
