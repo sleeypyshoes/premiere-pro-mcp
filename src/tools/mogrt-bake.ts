@@ -126,6 +126,9 @@ function crc32(data: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+/** 1 January 1980, the earliest date a zip can hold. Zero is not a date: it has month 0 and day 0. */
+const ZIP_DATE = (1 << 5) | 1;
+
 /** Write a deflated zip archive. */
 export function writeZip(entries: ZipEntry[]): Buffer {
   const parts: Buffer[] = [];
@@ -140,6 +143,7 @@ export function writeZip(entries: ZipEntry[]): Buffer {
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(0x0800, 6); // UTF-8 names
     local.writeUInt16LE(8, 8);
+    local.writeUInt16LE(ZIP_DATE, 12);
     local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(compressed.length, 18);
     local.writeUInt32LE(entry.data.length, 22);
@@ -150,6 +154,7 @@ export function writeZip(entries: ZipEntry[]): Buffer {
     header.writeUInt16LE(20, 6);
     header.writeUInt16LE(0x0800, 8);
     header.writeUInt16LE(8, 10);
+    header.writeUInt16LE(ZIP_DATE, 14);
     header.writeUInt32LE(crc, 16);
     header.writeUInt32LE(compressed.length, 20);
     header.writeUInt32LE(entry.data.length, 24);

@@ -91,6 +91,14 @@ describe("zip helpers", () => {
     expect(readZipEntry(zip, "nope")).toBeNull();
   });
 
+  it("gives every entry a real date in both headers", () => {
+    const zip = writeZip([{ name: "a.txt", data: Buffer.from("alpha") }]);
+    const central = zip.readUInt32LE(zip.length - 22 + 16);
+    for (const date of [zip.readUInt16LE(12), zip.readUInt16LE(central + 14)]) {
+      expect([(date >> 5) & 15, date & 31]).toEqual([1, 1]);
+    }
+  });
+
   it("detects template kinds from entry names", () => {
     expect(templateKind(["definition.json", "project.prgraphic"])).toBe("premiere");
     expect(templateKind(["definition.json", "project.aegraphic"])).toBe("after_effects");
