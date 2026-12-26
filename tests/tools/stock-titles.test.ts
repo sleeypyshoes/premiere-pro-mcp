@@ -140,6 +140,15 @@ describe("stock title catalog", () => {
     expect(stockTitleRoots({ PREMIERE_STOCK_MOGRT_DIRS: [root, join(workspace, "missing")].join(process.platform === "win32" ? ";" : ":") }, "linux")).toEqual([root]);
   });
 
+  it("looks in the folder for templates the person installed, after Premiere's own", () => {
+    const appData = join(workspace, "Roaming");
+    const installed = join(appData, "Adobe", "Common", "Motion Graphics Templates");
+    const programFiles = join(workspace, "Program Files");
+    const stock = join(programFiles, "Adobe", "Adobe Premiere Pro 2027", "Essential Graphics");
+    for (const folder of [installed, stock]) mkdirSync(folder, { recursive: true });
+    expect(stockTitleRoots({ APPDATA: appData, ProgramFiles: programFiles }, "win32")).toEqual([stock, installed]);
+  });
+
   it("list_stock_titles returns the catalog and fails clearly when nothing is installed", async () => {
     vi.stubEnv("PREMIERE_STOCK_MOGRT_DIRS", root);
     try {

@@ -1,5 +1,6 @@
 import { readBoundedRegularFile } from "../security/file-safety.js";
 import { existsSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, relative, sep } from "node:path";
 import { buildToolScript, escapeForExtendScript } from "../bridge/script-builder.js";
 import { sendCommand, BridgeOptions } from "../bridge/file-bridge.js";
@@ -70,7 +71,7 @@ export function readMogrtTextFields(mogrtPath: string): StockTitleTextField[] {
   return fields;
 }
 
-/** Folders that hold Premiere's stock Essential Graphics templates, newest install first. */
+/** Folders that hold Premiere's stock Essential Graphics templates, newest install first, then the ones the person has installed. */
 export function stockTitleRoots(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -109,6 +110,10 @@ export function stockTitleRoots(
       }
     }
   }
+  const support = platform === "win32"
+    ? env.APPDATA ?? join(homedir(), "AppData", "Roaming")
+    : platform === "darwin" ? join(env.HOME ?? homedir(), "Library", "Application Support") : null;
+  if (support) roots.push(join(support, "Adobe", "Common", "Motion Graphics Templates"));
   return roots.filter((root, index) => roots.indexOf(root) === index && existsSync(root));
 }
 
@@ -287,7 +292,7 @@ export function getStockTitleTools(bridgeOptions: BridgeOptions, catalog: () => 
   return {
     list_stock_titles: {
       description:
-        "List the Essential Graphics title templates that ship with the installed Premiere Pro (Basic Title, Lower Thirds, Credits, Social Media, and more), with each template's text fields in order and their default text. Reads the local .mogrt files only; does not contact Premiere. Use the names with add_title.",
+        "List the Essential Graphics title templates that ship with the installed Premiere Pro (Basic Title, Lower Thirds, Credits, Social Media, and more) or that the person has installed in it, with each template's text fields in order and their default text. Reads the local .mogrt files only; does not contact Premiere. Use the names with add_title.",
       parameters: {
         type: "object" as const,
         properties: {
