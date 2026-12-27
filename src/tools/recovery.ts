@@ -180,7 +180,10 @@ export async function createProjectBackup(
     if (!sameFileVersion(before, afterHash)) {
       throw new Error("Project file changed while its backup was being verified; do not rely on this copy");
     }
-    if (!sameFileVersion(backupAfterCopy, backupAfterHash) ||
+    // Synced folders (Google Drive, for one) may rewrite a new file's times once
+    // it is closed, so the backup is judged by its size and contents alone.
+    if (backupAfterCopy.size !== before.size ||
+        backupAfterHash.size !== before.size ||
         copiedBytes !== before.size ||
         sourceHash.bytes !== before.size ||
         backupHash.bytes !== before.size ||
