@@ -1,6 +1,47 @@
 import { sequenceReadProperties, sequenceReadScript, type SequenceReadArgs } from "./sequence-read.js";
 import { buildToolScript, escapeForExtendScript } from "../bridge/script-builder.js";
 import { sendCommand, BridgeOptions } from "../bridge/file-bridge.js";
+import { PREMIERE_MAX_LEVEL_DB } from "./audio.js";
+
+// What an editor needs to see beside a clip's times. Component names are translated in localized
+// Premiere builds, so they go by matchName and properties by every name they are known under.
+const editDetailsScript = `
+  function __editDetails(clip, type, into) {
+    try { into.linkedNodeIds = __linkedClipIds(clip); } catch (linkError) { into.linkedNodeIds = null; }
+    try {
+      var picture = {}, animated = [], seen = false;
+      for (var i = 0; i < clip.components.numItems && i < 64; i++) {
+        var component = clip.components[i], match = String(component.matchName || ""), shown = String(component.displayName || "");
+        if (type === "audio") {
+          if (match.indexOf("Internal Volume") !== 0 && match !== "audioVolume" && shown !== "Volume") continue;
+          for (var p = 0; p < component.properties.numItems; p++) {
+            var named = String(component.properties[p].displayName);
+            if (named !== "Level" && named !== "Nivel") continue;
+            var level = component.properties[p].getValue();
+            if (typeof level === "number" && isFinite(level)) into.levelDb = level > 0 ? 20 * Math.log(level) / Math.LN10 + ${PREMIERE_MAX_LEVEL_DB} : null;
+            try { if (component.properties[p].isTimeVarying()) into.levelAnimated = true; } catch (levelError) {}
+            return;
+          }
+          continue;
+        }
+        var fields = [];
+        if (match === "AE.ADBE Motion") fields = ["Position", "Scale", "Rotation"];
+        if (match === "AE.ADBE Opacity") fields = ["Opacity"];
+        for (var q = 0; fields.length && q < component.properties.numItems; q++) {
+          var property = component.properties[q];
+          for (var f = 0; f < fields.length; f++) {
+            var key = fields[f].toLowerCase();
+            if (picture[key] !== undefined || !__videoIntrinsicPropertyMatches(property, fields[f])) continue;
+            try { var is = property.getValue(); picture[key] = key === "position" ? [is[0], is[1]] : is; seen = true; } catch (valueError) {}
+            try { if (property.isTimeVarying()) animated.push(key); } catch (varyingError) {}
+            break;
+          }
+        }
+      }
+      if (seen) { picture.animated = animated; into.picture = picture; }
+    } catch (detailError) {}
+  }
+`;
 
 export function getInspectionTools(bridgeOptions: BridgeOptions) {
   return {
@@ -244,7 +285,7 @@ export function getInspectionTools(bridgeOptions: BridgeOptions) {
     },
 
     get_full_sequence_info: {
-      description: "Get bounded information about a sequence (50 clips by default; follow pagination.nextOffset; markers and transitions capped at 50 per collection): settings, all tracks with lock/mute/target state, paged clips with positions/effects/speed/enabled state, bounded markers, transitions, in/out points, and work area. Bounded source-alignment diagnostics include separate picture/sound offsets and media-pair group inconsistencies, with limited group context outside this page; they do not verify playback sync.",
+      description: "Get bounded information about a sequence (50 clips by default; follow pagination.nextOffset; markers and transitions capped at 50 per collection): settings, all tracks with lock/mute/target state, paged clips with positions/effects/speed/enabled state, bounded markers, transitions, in/out points, and work area. Bounded source-alignment diagnostics include separate picture/sound offsets and media-pair group inconsistencies, with limited group context outside this page; they do not verify playback sync. include_edit_details adds each clip's linked partners, sound level in dB and Motion/Opacity values.",
       parameters: {
         type: "object" as const,
         properties: {
@@ -253,9 +294,13 @@ export function getInspectionTools(bridgeOptions: BridgeOptions) {
             type: "string",
             description: "Sequence name or ID. Uses active sequence if omitted.",
           },
+          include_edit_details: {
+            type: "boolean",
+            description: "Add linkedNodeIds, levelDb (audio) and picture (video: scale, position, rotation, opacity, with the names of animated ones) to every clip (default: false).",
+          },
         },
       },
-      handler: async (args: SequenceReadArgs & { sequence_id?: string }) => {
+      handler: async (args: SequenceReadArgs & { sequence_id?: string; include_edit_details?: boolean }) => {
         const seqLookup = args.sequence_id
           ? `var seq = __findSequence("${escapeForExtendScript(args.sequence_id)}"); if (!seq) return __error("Sequence not found");`
           : `var seq = app.project.activeSequence; if (!seq) return __error("No active sequence");`;
@@ -264,6 +309,7 @@ export function getInspectionTools(bridgeOptions: BridgeOptions) {
         const script = buildToolScript(`
           ${bounds}
           ${seqLookup}
+          ${args.include_edit_details === true ? editDetailsScript : ""}
 
           // Settings
           var info = {
@@ -377,6 +423,7 @@ export function getInspectionTools(bridgeOptions: BridgeOptions) {
                 ci.effectsTruncated = ci.effectCount > ci.effects.length;
               } catch(e) {}
 
+              ${args.include_edit_details === true ? `__editDetails(clip, "video", ci);` : ""}
               __readPush(trackInfo.clips, ci);
             }
 
@@ -444,6 +491,7 @@ export function getInspectionTools(bridgeOptions: BridgeOptions) {
                 }
                 ci.effectsTruncated = ci.effectCount > ci.effects.length;
               } catch(e) {}
+              ${args.include_edit_details === true ? `__editDetails(clip, "audio", ci);` : ""}
               __readPush(trackInfo.clips, ci);
             }
 

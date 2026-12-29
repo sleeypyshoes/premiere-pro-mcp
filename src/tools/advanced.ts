@@ -663,6 +663,7 @@ export function getAdvancedTools(
             verified: sourceReadable,
             outcome: sourceReadable ? "verified" : "committed_unverified",
             clipName: after.clip.name,
+            nodeId: String(after.clip.nodeId),
             newTrackIndex: after.trackIndex,
             startSeconds: __ticksToSeconds(afterMoveStartTicks),
             endSeconds: __ticksToSeconds(afterMoveEndTicks)
@@ -1041,7 +1042,7 @@ export function getAdvancedTools(
 
     overwrite_clip: {
       description:
-        "Overwrite a project item onto validated timeline tracks and verify a new source placement at the requested time. Every video/audio stream the item actually has must land on the requested tracks; a picture-only or sound-only placement (for example 5.1 audio that does not fit a stereo track) is committed_unverified, not verified. Video-only and audio-only items overwrite only the receiving track, so Sequence.overwriteClip cannot smash V0 or A0 for the unused kind. When Premiere moves the source In to a sequence frame (an audio subclip cut between frames), the receipt reports sourceInShift and a note. slip_edit snaps to whole sequence frames, so it cannot correct a shift smaller than one frame.",
+        "Overwrite a project item onto validated timeline tracks and verify a new source placement at the requested time. Every video/audio stream the item actually has must land on the requested tracks; a picture-only or sound-only placement (for example 5.1 audio that does not fit a stereo track) is committed_unverified, not verified. Video-only and audio-only items overwrite only the receiving track, so Sequence.overwriteClip cannot smash V0 or A0 for the unused kind. When Premiere moves the source In to a sequence frame (an audio subclip cut between frames), the receipt reports sourceInShift and a note. slip_edit snaps to whole sequence frames, so it cannot correct a shift smaller than one frame. source_in_seconds and source_out_seconds place only that part of the source; the item's own In/Out marks are put back afterwards.",
       parameters: {
         type: "object" as const,
         properties: {
@@ -1063,6 +1064,8 @@ export function getAdvancedTools(
             pattern: "^auto_empty$",
             description: "Audio track index (0-based, default: 0), or \"auto_empty\" to use the lowest audio track with no clip in the placement range (for example when overwriting a nested sequence above existing music). auto_empty refuses, changing nothing, when every audio track is occupied there.",
           },
+          source_in_seconds: { type: "number", minimum: 0, description: "Start of the part of the source to place, in seconds. Needs source_out_seconds. The item's current marks are used if both are omitted." },
+          source_out_seconds: { type: "number", minimum: 0, description: "End of the part of the source to place, in seconds." },
         },
         required: ["item_id"],
       },
@@ -1071,7 +1074,17 @@ export function getAdvancedTools(
         start_seconds?: number;
         track_index?: number;
         audio_track_index?: number | "auto_empty";
+        source_in_seconds?: number;
+        source_out_seconds?: number;
       }) => {
+        const sourceIn = args.source_in_seconds, sourceOut = args.source_out_seconds;
+        const ranged = sourceIn !== undefined || sourceOut !== undefined;
+        if (ranged && !(Number.isFinite(sourceIn) && Number.isFinite(sourceOut) && (sourceIn as number) >= 0 && (sourceOut as number) > (sourceIn as number))) {
+          return { success: false, error: "source_in_seconds and source_out_seconds must both be given, finite and non-negative, with the end after the start" };
+        }
+        if (ranged && args.audio_track_index === "auto_empty") {
+          return { success: false, error: "auto_empty measures the item's own marks, so it cannot be combined with a source range; pass an audio_track_index" };
+        }
         const startSeconds = args.start_seconds ?? 0;
         const trackIndex = args.track_index ?? 0;
         const autoEmptyAudio = args.audio_track_index === "auto_empty";
@@ -1157,7 +1170,23 @@ export function getAdvancedTools(
 
           var videoWasPlaced = __isPlacedOn(seq.videoTracks[${trackIndex}]);
           var audioWasPlaced = __isPlacedOn(seq.audioTracks[audioTrackIndex]);
+          ${ranged ? `
+          var rangeType = __markMediaTypeForItem(item, 4);
+          var ownMarks = __itemMarksForRestore(item, rangeType);
+          if (!ownMarks) return __refuse("The project item's own In/Out marks could not be read, so they could not be put back. Nothing was changed.");
+          var markTolerance = __mediaGridTicks(item, rangeType) * 1.01;
+          function putMarksBack() {
+            try { return __restoreItemMarks(item, ownMarks, rangeType, markTolerance); } catch (putBackError) { return false; }
+          }
+          var rangeSet = false;
+          try { rangeSet = __setItemMarks(item, __secondsToTicks(${sourceIn}), __secondsToTicks(${sourceOut}), rangeType, markTolerance); } catch (rangeError) {}
+          if (!rangeSet) {
+            if (putMarksBack()) return __refuse("Premiere did not accept that part of " + item.name + ". Is it inside the source? Nothing was placed.");
+            return __error("Premiere did not accept that part of " + item.name + ", and its own In/Out marks could not be put back. Nothing was placed on the timeline.");
+          }
+          ` : ""}
           var placed = __overwriteItemOnRequestedTracks(seq, item, startTicks, ${trackIndex}, audioTrackIndex, videoReceives, audioReceives);
+          ${ranged ? "var marksRestored = putMarksBack();" : ""}
           if (!placed.ok) {
             if (placed.attempted) return __error(placed.error + " Inspect the timeline before retrying.", { outcome: "committed_unverified", verified: false, timelineChanged: null });
             return __error(placed.error);
@@ -1193,8 +1222,11 @@ export function getAdvancedTools(
             audioTrackAutoSelected: audioTrackChosen !== null,
             startSeconds: ${startSeconds},
             placedOnVideoTrack: videoPlaced,
-            placedOnAudioTrack: audioPlaced
+            placedOnAudioTrack: audioPlaced,
+            videoNodeId: videoPlaced && !videoWasPlaced ? String(__placedClipOn(seq.videoTracks[${trackIndex}]).nodeId) : null,
+            audioNodeId: audioPlaced && !audioWasPlaced ? String(__placedClipOn(seq.audioTracks[audioTrackIndex]).nodeId) : null
           };
+          ${ranged ? 'receipt.marksRestored = marksRestored;' : ""}
           // Timeline clips start on sequence frames, so Premiere moves a source In
           // that falls between frames (an audio subclip cut on a sample) to the
           // frame before it without saying so: live 26.5.2 placed a 112.2797 s In
