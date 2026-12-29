@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { runInNewContext } from "node:vm";
+import { createContext, runInContext, runInNewContext } from "node:vm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/bridge/file-bridge.js", () => ({
@@ -15,6 +15,7 @@ import { getMediaTools } from "../../src/tools/media.js";
 import { getMetadataTools } from "../../src/tools/metadata.js";
 import { getProjectTools } from "../../src/tools/project.js";
 import { getTrackTargetingTools } from "../../src/tools/track-targeting.js";
+import { mutationReceipt } from "../../src/workflows/mutation-receipt.js";
 
 const mockedSendCommand = vi.mocked(sendCommand);
 const bridgeOptions = { tempDir: "/tmp/issues-805-811", timeoutMs: 5000 };
@@ -92,6 +93,28 @@ describe("issue #808 — get_encoder_presets paging", () => {
   });
 });
 
+describe("set_active_sequence", () => {
+  function show(openSequence: (id: string) => unknown, active: string | null) {
+    const list = ["a", "b"].map((id) => ({ sequenceID: id, name: `Timeline ${id}` }));
+    const at: { path: string; sequences: object; activeSequence: unknown; openSequence: typeof openSequence } = {
+      path: "/p/one.prproj", sequences: Object.assign({ numSequences: 2 }, list), activeSequence: list.find((s) => s.sequenceID === active) ?? null, openSequence,
+    };
+    mockedSendCommand.mockImplementation(async (script: string) => JSON.parse(String(runInNewContext(`${getHelpersSource()}\n${script}`, { app: { project: at } }))));
+    return project.set_active_sequence.handler({ sequence_id: "b" });
+  }
+  it("opens the sequence's tab, as making it active alone doesn't", async () => {
+    const openSequence = vi.fn(() => true);
+    await expect(show(openSequence, "b")).resolves.toMatchObject({ success: true, data: { id: "b", opened: true } });
+    expect(openSequence).toHaveBeenCalledWith("b");
+  });
+  it("fails when Premiere won't open it", async () => {
+    await expect(show(() => false, "a")).resolves.toMatchObject({ success: false, error: expect.stringContaining("did not open") });
+  });
+  it("says when it can't tell, for one that was active already", async () => {
+    await expect(show(() => false, "b")).resolves.toMatchObject({ success: true, data: { opened: false } });
+  });
+});
+
 describe("issue #811 — import_fcp_xml into_open_project", () => {
   it("imports into the open project and verifies the sequence count grew", async () => {
     await project.import_fcp_xml.handler({ path: "/tmp/edit.xml", mode: "into_open_project", target_bin: "edits" });
@@ -130,6 +153,68 @@ describe("issue #811 — import_fcp_xml into_open_project", () => {
         newClipItemCount: 1,
         reuseNote: expect.stringContaining("find_item_usages"),
       },
+    });
+  });
+
+  describe("when Premiere adds nothing at first", () => {
+    const empty = { numTracks: 0 };
+    function host(onImport: (sequences: Record<string | number, unknown> & { numSequences: number }, quiet: boolean, items: { numItems: number; [i: number]: unknown }) => unknown) {
+      const items: { numItems: number; [i: number]: unknown } = { numItems: 0 };
+      const sequences: Record<string | number, unknown> & { numSequences: number } = { numSequences: 0 };
+      const tries: boolean[] = [];
+      const world = createContext({
+        File: function File(this: { exists: boolean; fsName: string }, p: string) { this.exists = true; this.fsName = p; },
+        app: { project: { path: "/p/one.prproj", rootItem: { nodeId: "root", name: "Project", type: 3, children: items }, sequences,
+          importFiles: (_files: string[], quiet: boolean) => { tries.push(quiet); return onImport(sequences, quiet, items); } } },
+      });
+      runInContext(getHelpersSource(), world); // one engine for every command, as in the panel
+      mockedSendCommand.mockImplementation(async (script: string) => JSON.parse(String(runInContext(script, world))));
+      return { tries, world };
+    }
+    const add = (sequences: Record<string | number, unknown> & { numSequences: number }) => { sequences[0] = { sequenceID: "new", name: "EP1", videoTracks: empty, audioTracks: empty }; sequences.numSequences = 1; };
+    const go = async () => {
+      vi.useFakeTimers();
+      try {
+        const result = project.import_fcp_xml.handler({ path: "/tmp/edit.xml", mode: "into_open_project" });
+        await vi.runAllTimersAsync();
+        return await result as { success: boolean; error?: string; data: Record<string, unknown> };
+      } finally { vi.useRealTimers(); }
+    };
+
+    it("waits for a sequence that turns up after the script has ended, without importing twice", async () => {
+      const { tries } = host((sequences) => { setTimeout(() => add(sequences), 1200); return true; });
+      expect(await go()).toMatchObject({ success: true, data: { newSequences: 1, newSequenceNames: ["EP1"] } });
+      expect(tries).toEqual([true]);
+    });
+
+    it("tries again as File > Import does, with messages allowed", async () => {
+      const { tries } = host((sequences, quiet) => { if (!quiet) add(sequences); return !quiet; });
+      expect(await go()).toMatchObject({ success: true, data: { newSequences: 1, targetBin: "Project", attempts: [{ suppressUI: true, returned: false }, { suppressUI: false, returned: true }] } });
+      expect(tries).toEqual([true, false]);
+    });
+
+    it("says nothing changed, which leaves no lock, when neither try adds anything", async () => {
+      const { tries } = host(() => false);
+      const result = await go();
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("nothing in the project changed"), data: { mutationOutcome: "not_applied" } });
+      expect(result.error).toContain("Premiere returned false; Premiere returned false");
+      expect(mutationReceipt(false, result.data, { dispatched: true }, "import_fcp_xml").outcome).toBe("not_applied");
+      expect(tries).toEqual([true, false]);
+    });
+
+    it("keeps the outcome unknown when files came in but no sequence", async () => {
+      host((_sequences, _quiet, items) => { items[items.numItems] = { nodeId: `f${items.numItems}`, name: "C1.MP4", type: 1 }; items.numItems++; return true; });
+      const result = await go();
+      expect(mutationReceipt(false, result.data, { dispatched: true }, "import_fcp_xml").outcome).toBe("unknown");
+      expect(result.error).toContain("2 project item(s)");
+    });
+
+    it("stops if another project is opened meanwhile", async () => {
+      const { world, tries } = host(() => { (world as { app: { project: { path: string } } }).app.project.path = "/p/other.prproj"; return true; });
+      const result = await go();
+      expect(result.error).toContain("Another project is open");
+      expect(mutationReceipt(false, result.data, { dispatched: true }, "import_fcp_xml").outcome).toBe("unknown");
+      expect(tries).toEqual([true]);
     });
   });
 

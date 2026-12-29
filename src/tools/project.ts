@@ -11,6 +11,9 @@ import { applyScratchDisks } from "./scratch-disks.js";
 const PROJECT_PANEL_METADATA_MIN_CHARS = 256;
 const PROJECT_PANEL_METADATA_MAX_CHARS = 200000;
 const PROJECT_PANEL_METADATA_DEFAULT_CHARS = 20000;
+// How long each try at an FCP XML import is watched for its sequences: about 5 seconds.
+const XML_IMPORT_LOOKS = 10;
+const XML_IMPORT_LOOK_MS = 500;
 
 export function getProjectTools(bridgeOptions: BridgeOptions) {
   return {
@@ -196,7 +199,7 @@ export function getProjectTools(bridgeOptions: BridgeOptions) {
     },
 
     set_active_sequence: {
-      description: "Set the active sequence by name or ID",
+      description: "Open a sequence in the Timeline panel and make it the active one, by name or ID. opened is false when it was active already and Premiere did not confirm that its tab is open.",
       parameters: {
         type: "object" as const,
         properties: {
@@ -211,12 +214,20 @@ export function getProjectTools(bridgeOptions: BridgeOptions) {
         const script = buildToolScript(`
           var seq = __findSequence("${escapeForExtendScript(args.sequence_id)}");
           if (!seq) return __refuse("Sequence not found: ${escapeForExtendScript(args.sequence_id)}");
+          // Setting activeSequence alone leaves a sequence whose tab is closed out of
+          // sight, though it then reads back as active. openSequence opens the tab.
+          var activeBefore = __getCurrentActiveSequence();
+          var wasActive = !!activeBefore && String(activeBefore.sequenceID) === String(seq.sequenceID);
+          var opened = false, openError = null;
+          try { opened = !!app.project.openSequence(seq.sequenceID); } catch (eOpen) { openError = String(eOpen); }
+          // For one that already has focus there is nothing to do, and Premiere may answer false.
+          if (!opened && !wasActive) return __refuse("Premiere did not open the sequence in its Timeline panel" + (openError ? ": " + openError : "."));
           app.project.activeSequence = seq;
           var active = __getCurrentActiveSequence();
           if (!active || String(active.sequenceID) !== String(seq.sequenceID)) {
-            return __error("Premiere did not activate the requested sequence. Re-read the active sequence before making timeline edits.");
+            return __refuse("Premiere did not activate the requested sequence. Re-read the active sequence before making timeline edits.");
           }
-          return __result({ active: true, verified: true, name: active.name, id: active.sequenceID });
+          return __result({ active: true, opened: opened, verified: true, name: active.name, id: active.sequenceID });
         `);
         return sendCommand(script, bridgeOptions);
       },
@@ -1030,7 +1041,7 @@ export function getProjectTools(bridgeOptions: BridgeOptions) {
 
     import_fcp_xml: {
       description:
-        "Import a Final Cut Pro XML file. Default mode new_project opens it as a new Premiere project: app.openFCPXML(path, projPath) requires a destination project path, and verified is true only when that destination exists as a file and Premiere has that exact path open. Mode into_open_project instead imports the XML into the currently open project with project.importFiles and succeeds only when the sequence count grew; the XML also brings its own clips, which can duplicate existing items, or Premiere can link them to existing items that point at the same media. That mode reports reusedItems (pre-existing project items and their bins that the new sequences use), so a later bin cleanup does not silently empty the new timelines.",
+        "Import a Final Cut Pro XML file. Default mode new_project opens it as a new Premiere project: app.openFCPXML(path, projPath) requires a destination project path, and verified is true only when that destination exists as a file and Premiere has that exact path open. Mode into_open_project instead imports the XML into the currently open project with project.importFiles and succeeds only when the sequence count grew, watching for a few seconds and trying once more with Premiere's own messages allowed; the XML also brings its own clips, which can duplicate existing items, or Premiere can link them to existing items that point at the same media. That mode reports reusedItems (pre-existing project items and their bins that the new sequences use), so a later bin cleanup does not silently empty the new timelines.",
       parameters: {
         type: "object" as const,
         properties: {
@@ -1067,33 +1078,64 @@ export function getProjectTools(bridgeOptions: BridgeOptions) {
             ? `var targetBin = __findBin("${escapeForExtendScript(args.target_bin)}");
                if (!targetBin) return __error(__findProjectItem("${escapeForExtendScript(args.target_bin)}") ? "${escapeForExtendScript(args.target_bin)} is not a bin; nothing was imported." : "Bin not found: ${escapeForExtendScript(args.target_bin)}");`
             : `var targetBin = app.project.rootItem;`;
-          const intoScript = buildToolScript(`
+          // Premiere can say yes and add nothing, or add the sequences only once the
+          // script has ended, so what was there before is kept in the panel's engine
+          // (__xmlImport) and compared by each command that follows.
+          const start = `
             var xmlFile = new File("${escapeForExtendScript(args.path)}");
             if (!xmlFile.exists) return __refuse("FCP XML file not found on disk: ${escapeForExtendScript(args.path)}");
             if (!app.project) return __refuse("No open project to import into");
             ${binLookup}
-            var sequencesBefore = app.project.sequences.numSequences;
             // Premiere can link the XML's clips to project items that already
             // point at the same media instead of importing new ones. Record which
             // items existed (and where) so the reuse can be reported: deleting the
             // old bin later would also remove the new sequences' clips.
-            var existingItems = {};
+            __xmlImport = { path: String(app.project.path), items: {}, itemCount: 0, sequences: {}, sequenceCount: app.project.sequences.numSequences, bin: String(targetBin.name), attempts: [] };
             var walk = function (bin, binPath) {
               var count = __childCount(bin);
               for (var w = 0; w < count; w++) {
                 var child = __childAt(bin, w);
                 if (!child) continue;
+                __xmlImport.itemCount++;
                 if (__isBinItem(child)) walk(child, binPath + "/" + child.name);
-                else existingItems[String(child.nodeId)] = binPath || "/";
+                else __xmlImport.items[String(child.nodeId)] = binPath || "/";
               }
             };
             walk(app.project.rootItem, "");
-            var sequenceIdsBefore = {};
-            for (var sb = 0; sb < sequencesBefore; sb++) sequenceIdsBefore[String(app.project.sequences[sb].sequenceID)] = true;
-            var importReturned = app.project.importFiles([xmlFile.fsName], true, targetBin, false);
-            var sequencesAfter = app.project.sequences.numSequences;
+            for (var sb = 0; sb < __xmlImport.sequenceCount; sb++) __xmlImport.sequences[String(app.project.sequences[sb].sequenceID)] = true;
+            var importReturned = null, importError = null;
+            try { importReturned = app.project.importFiles([xmlFile.fsName], true, targetBin, false); } catch (eImport) { importError = String(eImport); }
+            __xmlImport.attempts.push({ suppressUI: true, returned: importReturned, error: importError });
+          `;
+          // The way File > Import does it: Premiere may show its own messages.
+          const again = `
+            if (!__xmlImport || !app.project || String(app.project.path) !== __xmlImport.path) return __error("Another project is open now, so the import was not tried again.", { mutationOutcome: "unknown" });
+            var xmlFile = new File("${escapeForExtendScript(args.path)}");
+            ${args.target_bin ? binLookup : `var targetBin = null;
+            try { targetBin = app.project.getInsertionBin(); } catch (eBin) {}
+            if (!targetBin) targetBin = app.project.rootItem;`}
+            __xmlImport.bin = String(targetBin.name);
+            var importReturned = null, importError = null;
+            try { importReturned = app.project.importFiles([xmlFile.fsName], false, targetBin, false); } catch (eImport) { importError = String(eImport); }
+            __xmlImport.attempts.push({ suppressUI: false, returned: importReturned, error: importError });
+          `;
+          const compare = `
+            if (!__xmlImport || !app.project || String(app.project.path) !== __xmlImport.path) return __error("Another project is open now, so it is not known what was imported.", { mutationOutcome: "unknown" });
+            var existingItems = __xmlImport.items, sequenceIdsBefore = __xmlImport.sequences;
+            var sequencesBefore = __xmlImport.sequenceCount, sequencesAfter = app.project.sequences.numSequences;
             if (!(sequencesAfter > sequencesBefore)) {
-              return __jsonStringify({ success: false, error: "Premiere did not add a sequence from the FCP XML; nothing verifiable was imported.", data: { importReturned: !!importReturned, sequencesBefore: sequencesBefore, sequencesAfter: sequencesAfter } });
+              var itemsNow = 0;
+              var countItems = function (bin) {
+                var many = __childCount(bin);
+                for (var n = 0; n < many; n++) {
+                  var one = __childAt(bin, n);
+                  if (!one) continue;
+                  itemsNow++;
+                  if (__isBinItem(one)) countItems(one);
+                }
+              };
+              countItems(app.project.rootItem);
+              return __jsonStringify({ success: true, data: { waiting: true, attempts: __xmlImport.attempts, sequencesBefore: sequencesBefore, sequencesAfter: sequencesAfter, itemsBefore: __xmlImport.itemCount, itemsAfter: itemsNow } });
             }
             var reused = [];
             var reusedSeen = {};
@@ -1122,9 +1164,42 @@ export function getProjectTools(bridgeOptions: BridgeOptions) {
             }
             var newItemCount = 0;
             for (var nk in newClipItems) if (newClipItems.hasOwnProperty(nk)) newItemCount++;
-            return __result({ imported: true, verified: true, mode: "into_open_project", newSequences: sequencesAfter - sequencesBefore, newSequenceNames: newSequenceNames, sequenceCount: sequencesAfter, targetBin: targetBin.name, reusedItems: reused, reusedItemCount: reused.length, newClipItemCount: newItemCount, reuseNote: reused.length > 0 ? "The new sequences use project items that existed before this import. Deleting those items or their bins also removes these clips; check with find_item_usages first." : "No pre-existing project items are used by the new sequences." });
-          `);
-          return sendCommand(intoScript, bridgeOptions);
+            return __result({ imported: true, verified: true, mode: "into_open_project", newSequences: sequencesAfter - sequencesBefore, newSequenceNames: newSequenceNames, sequenceCount: sequencesAfter, targetBin: __xmlImport.bin, attempts: __xmlImport.attempts, reusedItems: reused, reusedItemCount: reused.length, newClipItemCount: newItemCount, reuseNote: reused.length > 0 ? "The new sequences use project items that existed before this import. Deleting those items or their bins also removes these clips; check with find_item_usages first." : "No pre-existing project items are used by the new sequences." });
+          `;
+          const reading = { ...bridgeOptions, mutating: false, mutationOnTimeout: false };
+          type Waiting = { waiting?: boolean; attempts?: unknown[]; sequencesBefore?: number; sequencesAfter?: number; itemsBefore?: number; itemsAfter?: number };
+          const waiting = (r: { success: boolean; data?: unknown }) => r.success && (r.data as Waiting | undefined)?.waiting === true;
+          let result = await sendCommand(buildToolScript(start + compare), bridgeOptions);
+          let late = false;
+          for (const attempt of [1, 2]) {
+            if (attempt === 2 && waiting(result)) result = await sendCommand(buildToolScript(again + compare), bridgeOptions);
+            for (let look = 0; look < XML_IMPORT_LOOKS && waiting(result); look++) {
+              await new Promise((resolve) => setTimeout(resolve, XML_IMPORT_LOOK_MS));
+              result = await sendCommand(buildToolScript(compare), reading);
+              late = true;
+            }
+          }
+          if (!waiting(result)) {
+            // Sequences that turned up late may still be turning up.
+            for (let look = 0; late && look < XML_IMPORT_LOOKS && result.success; look++) {
+              const had = (result.data as { newSequences?: number }).newSequences;
+              await new Promise((resolve) => setTimeout(resolve, XML_IMPORT_LOOK_MS));
+              result = await sendCommand(buildToolScript(compare), reading);
+              if ((result.data as { newSequences?: number } | undefined)?.newSequences === had) break;
+            }
+            return result;
+          }
+          const { waiting: _waiting, ...left } = result.data as Waiting;
+          const added = (left.itemsAfter ?? 0) - (left.itemsBefore ?? 0);
+          if (added !== 0 || left.sequencesAfter !== left.sequencesBefore) {
+            return { success: false, error: `Premiere brought in ${added} project item(s) from the FCP XML but no sequence.`, data: { ...left, mutationOutcome: "unknown" } };
+          }
+          // An import can only add items and sequences. Neither count moved, so there is nothing to reconcile.
+          return {
+            success: false,
+            error: `Premiere did not add a sequence from the FCP XML, and nothing in the project changed. It was tried twice (${(left.attempts as { returned: unknown; error: string | null }[]).map((a) => a.error ?? `Premiere returned ${String(a.returned)}`).join("; ")}).`,
+            data: { ...left, mutationOutcome: "not_applied", timelineChanged: false },
+          };
         }
         if (typeof args.project_path !== "string" || !args.project_path.trim()) {
           return {

@@ -3676,6 +3676,8 @@ function __jsonStringify(obj) {
 // none. __result reports how many entries the command added so an agent can
 // undo exactly that call.
 var __undoStart = null;
+// What was in the project before import_fcp_xml, for the commands that look again.
+var __xmlImport = null;
 var __commandMutating = false;
 var __markerWriteAttempted = false;
 var __stillFrameRecoveryRequired = false;
